@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+
+- The Appspace ID is optional on deferred deep links. Every claim now sends
+  the publishable key (`X-API-Key`), and the server takes the Appspace from it:
+  `claimDeferredLink(context)`, `claimBySignals(context)` and
+  `claimDeferredLinkAsync(context, callback)` / `claimBySignalsAsync(context, callback)`
+  are new overloads, and the existing ones take a nullable `appspaceId`, so
+  code that passes it compiles and works as before. A null or blank ID is left
+  out of the request; an ID for a different Appspace than the key's gets a 403.
+- A startup check-in. After `configure` (with a context), the SDK sends one
+  request to `/v1/api/sdk/hello` in the background: once per app version in a
+  release build, and on every configure in a debuggable app. One attempt, a
+  10 second limit, never billed, and nothing thrown. In a debuggable app it
+  logs one line under `TolinkuSDK` saying whether the key works, for example
+  `Tolinku ready: Appspace "Pantry" (publishable key)`. Set
+  `Tolinku.sendHello = false` before `configure` to turn it off.
+
+### Changed
+
+- `claimBySignals` and `claimDeferredLink` no longer throw
+  `IllegalArgumentException` for a blank `appspaceId`; they leave it out
+  instead, since the key is enough.
+- Deferred claims now send the publishable key, so an `appspaceId` from a
+  different Appspace than the key (a staging key with the production ID, say)
+  now fails with a 403 where it used to work. Leave `appspaceId` out and the
+  key decides.
+- In tests that mock `claimDeferredLink` or `claimBySignals` with `any()`
+  matchers, the new overloads make the call ambiguous: use `any<String>()`
+  for the ID.
+
 ## 0.8.3
 
 ### Added

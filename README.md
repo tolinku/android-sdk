@@ -27,7 +27,7 @@ Add the dependency to your module-level `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("com.tolinku:sdk:0.8.3")
+    implementation("com.tolinku:sdk:0.9.0")
 }
 ```
 
@@ -41,12 +41,27 @@ import com.tolinku.sdk.Tolinku
 // Configure the SDK (typically in Application.onCreate)
 Tolinku.configure(apiKey = "tolk_pub_your_api_key", context = this)
 
+// In your launch Activity: recover the link that led to this install.
+// No Appspace ID needed; the SDK sends your key and Tolinku knows its Appspace.
+lifecycleScope.launch {
+    Tolinku.deferred.claimDeferredLink(context = this@MainActivity)
+        ?.let { routeTo(it.deepLinkPath) }
+}
+
 // Identify a user
 Tolinku.setUserId("user_123")
 
 // Track a custom event
 Tolinku.track("purchase", properties = mapOf("plan" to "growth"))
 ```
+
+In debug builds the SDK logs one line saying whether the key works, under the `TolinkuSDK` tag:
+
+```
+Tolinku ready: Appspace "Pantry" (publishable key)
+```
+
+If the key is wrong, the line says what's wrong with it instead. To check, configure sends one small request in the background (never billed). The check-in and the line need `context` in `configure`. A release build sends it once per app version and logs nothing. To turn it off, set `Tolinku.sendHello = false` before `configure`.
 
 ## Set it up with your AI tool
 
@@ -159,10 +174,7 @@ if (link != null) {
 
 // Claim by device signal matching. Timezone, language, screen size, pixel ratio and
 // OS version are collected for you.
-val link = deferred.claimBySignals(
-    appspaceId = "64f0a1b2c3d4e5f60718",
-    context = this,
-)
+val link = deferred.claimBySignals(context = this)
 ```
 
 On Android the Play Install Referrer is the deterministic mechanism: a Tolinku
@@ -175,18 +187,17 @@ Prefer `claimDeferredLink()` over choosing a mechanism yourself:
 
 ```kotlin
 // Referrer first, device signals as the fallback.
-val link = Tolinku.deferred.claimDeferredLink(
-    appspaceId = "64f0a1b2c3d4e5f60718",
-    context = this,
-)
+val link = Tolinku.deferred.claimDeferredLink(context = this)
 link?.let { routeTo(it.deepLinkPath) }
 ```
 
 Call it once on first launch. Calling again is safe, but a claim is consumed the
 first time it succeeds, so a second call returns nothing.
 
-`appspaceId` is your Appspace ID, not your subdomain or slug. Copy it from the dashboard
-under **Integrate** or **Settings**. It looks like `64f0a1b2c3d4e5f60718`.
+You don't need your Appspace ID for any of these: the SDK sends your publishable key,
+and Tolinku takes the Appspace from it. Code that passes `appspaceId` keeps working. If you
+pass it, it must be the key's Appspace ID (not the subdomain or slug), or the claim fails
+with a 403.
 
 
 ### In-App Messages
@@ -245,11 +256,14 @@ if (link != null) {
 ## Configuration Options
 
 ```kotlin
+// Optional. Set before configure to skip the startup check-in (and its debug log line).
+Tolinku.sendHello = false
+
 // Full configuration
 Tolinku.configure(
     apiKey = "tolk_pub_your_api_key",     // Required. Your Tolinku publishable API key.
     baseUrl = "https://api.tolinku.com", // Optional. API base URL.
-    context = this,                      // Optional. Application context for lifecycle events.
+    context = this,                      // Optional. Application context for lifecycle events and the startup check-in.
     debug = false,                       // Optional. Enable debug logging.
 )
 
@@ -269,6 +283,7 @@ Tolinku.shutdown()
 | `configure(apiKey, baseUrl?, context?, debug?)` | Initialize the SDK |
 | `setUserId(userId)` | Set or clear the current user ID |
 | `track(eventType, properties?)` | Track a custom event |
+| `sendHello` | Startup check-in and debug status line (default `true`) |
 | `shutdown()` | Release all resources |
 
 ### `Tolinku.analytics`
@@ -314,8 +329,10 @@ Tolinku.shutdown()
 
 | Method | Description |
 |--------|-------------|
-| `claimByToken(token)` | Claim a deferred link by token |
-| `claimBySignals(appspaceId, context)` | Claim a deferred link by device signals |
+| `claimDeferredLink(context, force?)` | Claim the install's link: Play Install Referrer first, then device signals |
+| `claimByToken(token, appspaceId?)` | Claim a deferred link by token |
+| `claimBySignals(context)` | Claim a deferred link by device signals |
+| `claimBySignals(appspaceId?, context)` | The same, with the Appspace ID as before (optional) |
 
 ### `Tolinku.messages`
 

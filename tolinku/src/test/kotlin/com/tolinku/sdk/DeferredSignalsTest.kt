@@ -223,14 +223,40 @@ class DeferredSignalsTest {
     // -----------------------------------------------------------------------
 
     @Test
-    fun `claimBySignals posts unauthenticated to the expected path`() = runTest {
+    fun `claimBySignals posts with the API key to the expected path`() = runTest {
         enqueueMatch()
         deferred.claimBySignals("64f0a1b2c3d4e5f60718", mockContext(1080, 2340, 2.625f))
 
         val request = server.takeRequest()
         assertEquals("POST", request.method)
         assertEquals("/v1/api/deferred/claim-by-signals", request.path)
-        assertNull("should not send an API key", request.getHeader("X-API-Key"))
+        assertEquals("tolk_pub_test_key", request.getHeader("X-API-Key"))
+    }
+
+    @Test
+    fun `claimBySignals without an Appspace ID sends the key and omits appspace_id`() = runTest {
+        enqueueMatch()
+        val link = deferred.claimBySignals(mockContext(1080, 2340, 2.625f))
+
+        assertNotNull(link)
+        val request = server.takeRequest()
+        assertEquals("tolk_pub_test_key", request.getHeader("X-API-Key"))
+        val body = JSONObject(request.body.readUtf8())
+        assertTrue("signals are still sent", body.has("timezone"))
+        assertTrue("appspace_id must be left out", !body.has("appspace_id"))
+    }
+
+    @Test
+    fun `claimDeferredLink with only a context sends the key and omits appspace_id`() = runTest {
+        // The path the README and the dashboard's setup snippet show.
+        enqueueMatch()
+        val link = deferred.claimDeferredLink(mockContext(1080, 2340, 2.625f), force = true)
+
+        assertNotNull(link)
+        val request = server.takeRequest()
+        assertEquals("/v1/api/deferred/claim-by-signals", request.path)
+        assertEquals("tolk_pub_test_key", request.getHeader("X-API-Key"))
+        assertTrue("appspace_id must be left out", !JSONObject(request.body.readUtf8()).has("appspace_id"))
     }
 
     @Test
@@ -266,12 +292,15 @@ class DeferredSignalsTest {
     }
 
     @Test
-    fun `blank appspaceId is rejected before any request`() = runTest {
-        try {
-            deferred.claimBySignals("   ", mockContext(1080, 2340, 2.625f))
-            fail("Expected IllegalArgumentException")
-        } catch (e: IllegalArgumentException) {
-            assertTrue(e.message!!.contains("appspaceId"))
-        }
+    fun `a blank or null appspaceId is left out rather than sent`() = runTest {
+        // The key names the Appspace now, so an unset ID (an empty build
+        // config value, say) is not an error worth failing the claim over.
+        enqueueMatch()
+        deferred.claimBySignals("   ", mockContext(1080, 2340, 2.625f))
+        assertTrue(!JSONObject(server.takeRequest().body.readUtf8()).has("appspace_id"))
+
+        enqueueMatch()
+        deferred.claimBySignals(null, mockContext(1080, 2340, 2.625f))
+        assertTrue(!JSONObject(server.takeRequest().body.readUtf8()).has("appspace_id"))
     }
 }

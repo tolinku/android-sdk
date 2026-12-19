@@ -116,16 +116,18 @@ internal class TolinkuClient(
      * as [origin].
      *
      * @param origin the scheme, host and port to ask, or null for the configured API
+     * @param timeoutMs the whole time allowed for the call
      */
     suspend fun postOnce(
         path: String,
         body: JSONObject,
         authenticated: Boolean,
-        origin: String? = null
+        origin: String? = null,
+        timeoutMs: Long = ONE_SHOT_TIMEOUT_MS
     ): RawReply {
         val request = buildRequest(path, "POST", body, null, authenticated, origin)
         return suspendCancellableCoroutine { continuation ->
-            val call = oneShotClient().newCall(request)
+            val call = oneShotClient(timeoutMs).newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -155,8 +157,8 @@ internal class TolinkuClient(
      * The client [postOnce] uses: the shared one, sharing its connections and
      * threads, with a limit on the whole call and no retry of its own.
      */
-    internal fun oneShotClient(): OkHttpClient = httpClient.newBuilder()
-        .callTimeout(ONE_SHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    internal fun oneShotClient(timeoutMs: Long = ONE_SHOT_TIMEOUT_MS): OkHttpClient = httpClient.newBuilder()
+        .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
