@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -41,6 +42,38 @@ object Tolinku {
      */
     @JvmStatic
     var debug: Boolean = false
+
+    /**
+     * When true (the default), [configure] checks in once with Tolinku in the
+     * background: a single request to `/v1/api/sdk/hello` that tells the
+     * dashboard the SDK has started. It is never billed, never retried, and
+     * never blocks or fails startup.
+     *
+     * A release build checks in once per app version (once per install and once
+     * per update). A debuggable app checks in on every configure and logs one
+     * line saying whether the key works, for example
+     * `Tolinku ready: Appspace "Pantry" (publishable key)`. Nothing is logged in
+     * a release build.
+     *
+     * It needs the context passed to [configure]. Set this to false before
+     * calling [configure] to turn it off:
+     *
+     * ```kotlin
+     * Tolinku.sendHello = false
+     * Tolinku.configure(apiKey = "tolk_pub_...", context = this)
+     * ```
+     *
+     * A property rather than a parameter on [configure], because a new default
+     * argument there would change its compiled signature and break apps that
+     * do not recompile.
+     */
+    @JvmStatic
+    @Volatile
+    var sendHello: Boolean = true
+
+    /** The check-in in flight, cancelled by the next configure or by shutdown. */
+    @Volatile
+    private var helloJob: Job? = null
 
     @Volatile
     private var client: TolinkuClient? = null
@@ -226,7 +259,12 @@ object Tolinku {
 
         this.debug = debug
 
+        val newClient: TolinkuClient
         synchronized(lock) {
+            // A check-in still running belongs to the client about to close.
+            helloJob?.cancel()
+            helloJob = null
+
             // Shut down old instances first (flushes and cancels their scopes)
             _analytics?.let { runBlocking { it.shutdown() } }
             _ecommerce?.let { runBlocking { it.shutdown() } }
@@ -240,7 +278,7 @@ object Tolinku {
             configuredApiKey = apiKey
             configuredBaseUrl = baseUrl
 
-            val newClient = TolinkuClient(apiKey, baseUrl)
+            newClient = TolinkuClient(apiKey, baseUrl)
             client = newClient
             _analytics = Analytics(newClient)
             _ecommerce = Ecommerce(newClient) { _userId }
@@ -289,6 +327,41 @@ object Tolinku {
 
         if (debug) {
             Log.d(TAG, "Tolinku SDK v$VERSION configured (baseUrl=$baseUrl)")
+        }
+
+        startHello(newClient, _context)
+    }
+
+    /**
+     * Check in with Tolinku in the background, as described on [sendHello].
+     * Nothing here may throw: it runs at the end of [configure].
+     */
+    private fun startHello(client: TolinkuClient, context: Context?) {
+        if (!sendHello || context == null) return
+        val appContext = context.applicationContext ?: context
+        try {
+            synchronized(lock) {
+                // A shutdown or another configure got in first: this client is gone.
+                if (this.client !== client) return
+                // Its own background scope, not [scope]: that one runs on the main
+                // thread and is built lazily so unit tests never touch it. The package
+                // and preferences reads happen there too, off the caller's thread.
+                helloJob = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    val hello = try {
+                        SdkHello(
+                            client = client,
+                            isDebugBuild = SdkHello.isDebuggable(appContext),
+                            appVersion = SdkHello.appVersion(appContext),
+                            store = try { SdkHello.prefsStore(appContext) } catch (e: Throwable) { null },
+                        )
+                    } catch (e: Throwable) {
+                        return@launch
+                    }
+                    hello.run()
+                }
+            }
+        } catch (e: Throwable) {
+            // Never worth failing configure over.
         }
     }
 
@@ -489,6 +562,9 @@ object Tolinku {
 
             // Cancel the SDK coroutine scope
             resetScope()
+
+            helloJob?.cancel()
+            helloJob = null
 
             client?.shutdown()
             client = null

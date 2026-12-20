@@ -16,6 +16,11 @@ import java.util.TimeZone
  * Deferred deep links allow users who install the app via a link
  * to be routed to the correct content after installation, even though
  * the link could not be handled at click time.
+ *
+ * Every claim sends the publishable key the SDK was configured with, and the
+ * server takes the Appspace from that key, so the Appspace ID is optional
+ * everywhere here. Passing it still works; if it names a different Appspace
+ * than the key's, the server answers 403 and the claim throws.
  */
 class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
 
@@ -23,6 +28,8 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
      * Claim a deferred deep link using a known token.
      *
      * @param token The deferred link token (typically passed via a query parameter).
+     * @param appspaceId Optional. The server takes the Appspace from the API key; when
+     *   given, it must be that same Appspace.
      * @return The [DeferredLink] if found, or null if no matching link exists.
      * @throws IllegalArgumentException if token is blank.
      * @throws TolinkuException if the request fails for reasons other than "not found".
@@ -32,15 +39,15 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
         require(token.isNotBlank()) { "token must not be blank" }
 
         return try {
-            // appspaceId narrows what the token may claim, never widens it, and
-            // it is what lets a failed claim be attributed: the default host
-            // resolves to no Appspace, so without it a miss belongs to nobody
-            // and goes uncounted.
-            val response = client.getPublic(
+            // The key names the Appspace, which narrows what the token may
+            // claim and lets a failed claim be attributed. appspaceId is only
+            // sent when the caller gave one, for servers and callers from
+            // before the key was accepted here.
+            val response = client.get(
                 "/v1/api/deferred/claim",
                 queryParams = buildMap {
                     put("token", token)
-                    if (!appspaceId.isNullOrBlank()) put("appspace_id", appspaceId)
+                    if (!appspaceId.isNullOrBlank()) put("appspace_id", appspaceId.trim())
                 }
             )
             DeferredLink.fromJson(response)
@@ -58,8 +65,8 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
      * If an application context is available, it also attempts to retrieve
      * the Google Play Install Referrer data.
      *
-     * The signals are read from the device, so nothing beyond the Appspace ID and
-     * a context needs passing. Pass one only where you hold a better value than
+     * The signals are read from the device, so nothing beyond a context needs
+     * passing. Pass one only where you hold a better value than
      * the SDK can read, and pass it in the form matching compares against: an
      * IANA timezone ("Asia/Seoul"), a BCP-47 tag with its region ("ko-KR"),
      * screen size in density independent pixels, and a version starting with a
@@ -69,7 +76,9 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
      * comparison, so leaving one out is safe. One in the wrong shape is worse
      * than none, which is why these are overrides rather than the only source.
      *
-     * @param appspaceId The Appspace ID to claim the link for.
+     * @param appspaceId Optional, and null or blank means not given: the server takes
+     *   the Appspace from the API key. When given, it must be the key's Appspace
+     *   (not the slug or subdomain), or the server answers 403.
      * @param context Android context used to read display metrics.
      * @param timezone IANA identifier, overriding the device's.
      * @param language BCP-47 tag with region, overriding the device's.
@@ -78,11 +87,10 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
      * @param devicePixelRatio Ratio of physical pixels to density independent ones.
      * @param osVersion Version compared on its leading digits.
      * @return The [DeferredLink] if a match is found, or null otherwise.
-     * @throws IllegalArgumentException if appspaceId is blank.
      * @throws TolinkuException if the request fails for reasons other than "not found".
      */
     suspend fun claimBySignals(
-        appspaceId: String,
+        appspaceId: String?,
         context: Context,
         timezone: String? = null,
         language: String? = null,
@@ -91,8 +99,6 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
         devicePixelRatio: Double? = null,
         osVersion: String? = null,
     ): DeferredLink? {
-        require(appspaceId.isNotBlank()) { "appspaceId must not be blank" }
-
         val (collectedWidth, collectedHeight) = getScreenDimensions(context)
 
         // Anything the caller passed wins. A value from their own lookup is
@@ -100,7 +106,7 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
         // rest, which is the mistake that makes a partial override worse than
         // none at all.
         val body = JSONObject().apply {
-            put("appspace_id", appspaceId)
+            if (!appspaceId.isNullOrBlank()) put("appspace_id", appspaceId.trim())
             // A blank string and a non-positive number are treated as absent
             // rather than as an override. They are what an unset configuration
             // value and a failed lookup look like, and taking them literally
@@ -120,13 +126,31 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
         }
 
         return try {
-            val response = client.postPublic("/v1/api/deferred/claim-by-signals", body)
+            val response = client.post("/v1/api/deferred/claim-by-signals", body)
             DeferredLink.fromJson(response)
         } catch (e: TolinkuException) {
             if (e.statusCode == 404) return null
             throw e
         }
     }
+
+    /**
+     * [claimBySignals] without an Appspace ID: the server takes it from the API key.
+     *
+     * A separate function rather than a default on the first parameter, so
+     * calls that pass the ID, and apps compiled against them, are untouched.
+     */
+    suspend fun claimBySignals(
+        context: Context,
+        timezone: String? = null,
+        language: String? = null,
+        screenWidth: Int? = null,
+        screenHeight: Int? = null,
+        devicePixelRatio: Double? = null,
+        osVersion: String? = null,
+    ): DeferredLink? = claimBySignals(
+        null, context, timezone, language, screenWidth, screenHeight, devicePixelRatio, osVersion
+    )
 
     /**
      * Recover the link that led to this install, trying both mechanisms.
@@ -140,17 +164,21 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
      * Call once on first launch. It is safe to call again, but a claim is
      * consumed the first time it succeeds, so a second call returns null.
      *
-     * @param appspaceId The Appspace ID, not the slug or subdomain.
+     * ```kotlin
+     * val link = Tolinku.deferred.claimDeferredLink(context = this)
+     * ```
+     *
+     * @param appspaceId Optional, and null or blank means not given: the server takes
+     *   the Appspace from the API key. When given, it must be the key's Appspace ID
+     *   (not the slug or subdomain).
      * @param context Used for the referrer connection and screen metrics.
      * @return The claimed [DeferredLink], or null when nothing was waiting.
      */
     suspend fun claimDeferredLink(
-        appspaceId: String,
+        appspaceId: String?,
         context: Context,
         force: Boolean = false,
     ): DeferredLink? {
-        require(appspaceId.isNotBlank()) { "appspaceId must not be blank" }
-
         // Claiming is a first-launch action, but nothing stops an app calling
         // this on every launch. Each repeat costs a request and records a miss,
         // so a healthy integration would report a match rate near zero.
@@ -179,6 +207,15 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
         rememberAttempt(context)
         return bySignals
     }
+
+    /**
+     * [claimDeferredLink] without an Appspace ID: the server takes it from the
+     * API key the SDK was configured with.
+     */
+    suspend fun claimDeferredLink(
+        context: Context,
+        force: Boolean = false,
+    ): DeferredLink? = claimDeferredLink(null, context, force)
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(CLAIM_PREFS, Context.MODE_PRIVATE)
@@ -219,13 +256,14 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
     /**
      * Java-friendly callback wrapper for [claimDeferredLink].
      *
-     * @param appspaceId The Appspace ID, not the slug or subdomain.
+     * @param appspaceId Optional (null to leave it out): the server takes the Appspace
+     *   from the API key.
      * @param context Used for the referrer connection and screen metrics.
      * @param callback Invoked with a [Result] when the operation completes.
      */
     @JvmOverloads
     fun claimDeferredLinkAsync(
-        appspaceId: String,
+        appspaceId: String?,
         context: Context,
         callback: TolinkuCallback<DeferredLink?>,
         force: Boolean = false,
@@ -242,12 +280,13 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
     /**
      * Java-friendly callback wrapper for [claimBySignals].
      *
-     * @param appspaceId The Appspace ID to claim the link for.
+     * @param appspaceId Optional (null to leave it out): the server takes the Appspace
+     *   from the API key.
      * @param context Android context used to read display metrics.
      * @param callback Invoked with a [Result] when the operation completes.
      */
     fun claimBySignalsAsync(
-        appspaceId: String,
+        appspaceId: String?,
         context: Context,
         callback: TolinkuCallback<DeferredLink?>
     ) {
@@ -256,6 +295,25 @@ class DeferredDeepLink internal constructor(private val client: TolinkuClient) {
             callback.onResult(result)
         }
     }
+
+    /**
+     * Java-friendly callback wrapper for [claimDeferredLink] without an
+     * Appspace ID.
+     */
+    @JvmOverloads
+    fun claimDeferredLinkAsync(
+        context: Context,
+        callback: TolinkuCallback<DeferredLink?>,
+        force: Boolean = false,
+    ) = claimDeferredLinkAsync(null, context, callback, force)
+
+    /**
+     * Java-friendly callback wrapper for [claimBySignals] without an Appspace ID.
+     */
+    fun claimBySignalsAsync(
+        context: Context,
+        callback: TolinkuCallback<DeferredLink?>
+    ) = claimBySignalsAsync(null, context, callback)
 
     /**
      * Return the screen width and height in pixels, using WindowMetrics on

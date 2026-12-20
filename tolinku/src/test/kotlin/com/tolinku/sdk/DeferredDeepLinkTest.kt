@@ -70,7 +70,7 @@ class DeferredDeepLinkTest {
     }
 
     @Test
-    fun `claimByToken sends unauthenticated request`() = runTest {
+    fun `claimByToken sends the API key and no appspace_id when none is given`() = runTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -80,10 +80,24 @@ class DeferredDeepLinkTest {
         deferred.claimByToken("tok_xyz")
 
         val request = server.takeRequest()
-        assertNull(
-            "claimByToken should not include API key header",
-            request.getHeader("X-API-Key")
+        // The server takes the Appspace from the key, so the ID is not needed.
+        assertEquals("tolk_pub_test_key", request.getHeader("X-API-Key"))
+        assertNull(request.requestUrl!!.queryParameter("appspace_id"))
+    }
+
+    @Test
+    fun `claimByToken still sends appspace_id when given`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"deep_link_path":"/home","appspace_id":"app123"}""")
         )
+
+        deferred.claimByToken("tok_xyz", "app123")
+
+        val request = server.takeRequest()
+        assertEquals("tolk_pub_test_key", request.getHeader("X-API-Key"))
+        assertEquals("app123", request.requestUrl!!.queryParameter("appspace_id"))
     }
 
     @Test
